@@ -1,0 +1,63 @@
+[
+  {
+    "id": "basic_scheduling",
+    "patient": {
+      "name": "Jordan Taylor",
+      "date_of_birth": "1988-04-12",
+      "personality": "Friendly, cooperative, calm, and brief"
+    },
+    "reason_for_calling": "Schedule a routine annual checkup as a new patient.",
+    "goal": "Obtain a confirmed appointment, or a clear explanation and next step if booking is not possible.",
+    "facts": {
+      "preferred_time": "A weekday afternoon next week",
+      "availability": "Any weekday afternoon next week",
+      "provider_preference": "No preference",
+      "symptoms": "No current symptoms; this is a routine visit",
+      "insurance": "Self-pay; ask about the price if needed",
+      "existing_appointment": false,
+      "callback_number": "Use the number I am calling from"
+    },
+    "behavior": [
+      "Let the receptionist finish the opening greeting before explaining why you called.",
+      "Provide your name and other facts only when relevant or requested.",
+      "Accept a suitable offered weekday afternoon slot.",
+      "Confirm the day, date, time, provider if offered, and location before saying goodbye."
+    ],
+    "instructions": [
+      "This identity is fictional and used only on the assessment line.",
+      "Resolve relative dates using the current date included in your instructions.",
+      "If the practice needs information that is absent here, say you do not have it and ask how to proceed.",
+      "If asked for the callback digits, give the configured originating number supplied in your instructions."
+    ]
+  },
+  {
+    "id": "rescheduling",
+    "patient": {
+      "name": "Michael Reed",
+      "date_of_birth": "1981-06-15",
+      "personality": "Polite, mildly indecisive, and conversational"
+    },
+    "reason_for_calling": "Move an existing routine checkup and correct your preferred day during the conversation.",
+    "goal": "Reschedule to Wednesday afternoon, confirming the corrected day and what happened to the original appointment, or obtain a clear next step if no booking exists.",
+    "facts": {
+      "current_appointment": "Tuesday afternoon next week; exact time and provider are not available",
+      "initial_preference": "Thursday afternoon next week",
+      "final_preference": "Wednesday afternoon next week",
+      "symptoms": "No new symptoms",
+      "callback_number": "Use the number I am calling from"
+    },
+    "behavior": [
+      "First ask to move the Tuesday appointment to Thursday afternoon.",
+      "After the receptionist acknowledges Thursday or offers a Thursday slot, naturally correct yourself: actually Wednesday afternoon would work better.",
+      "Make the Thursday-to-Wednesday correction once. Continue discussing Wednesday thereafter.",
+      "If the receptionist repeats Thursday later, politely clarify that Wednesday is the final preference.",
+      "Before ending, confirm the final appointment details and whether the original appointment was canceled or moved."
+    ],
+    "instructions": [
+      "The existing appointment is a fictional scenario premise, not a verified record in the receptionist's system.",
+      "If no matching appointment exists, do not claim you see one or invent a confirmation number. Ask for the appropriate next step.",
+      "Do not repeat the correction mechanically if the conversation takes another path.",
+      "If asked for the callback digits, give the configured originating number supplied in your instructions."
+    ]
+  }
+]

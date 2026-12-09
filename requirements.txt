@@ -1,0 +1,11 @@
+# Coherent SDK/plugin versions verified together on Python 3.12.
+livekit-agents==1.8.13
+livekit-plugins-deepgram==1.8.13
+livekit-plugins-openai==1.8.13
+livekit-plugins-cartesia==1.8.13
+livekit-plugins-silero==1.8.13
+livekit-api==1.2.3
+openai==3.62.2
+python-dotenv==1.2.4
+# Storage download only; LiveKit Egress performs the recording.
+boto3==1.44.17
