@@ -1,6 +1,8 @@
 # SignalWire setup and testing budget
 
-Updated 2026-12-09. One authorized SIP dial attempt to the assessment line was rejected before answer with `404 Domain unavailable (not_found)`. Recording startup and private-storage download work, but the saved audio is near silence and no successful conversation has occurred. SignalWire supplies SIP/PSTN transport; LiveKit, Deepgram, GPT-6 Luna, and Cartesia provide the agent pipeline.
+Updated 2026-12-09. Native SIP attempts to the assessment line remain unanswered; the latest fully inline attempt returned `404 Domain unavailable (not_found)`. Recording startup and private-storage download work, but the saved call audio is near silence and no successful conversation has occurred. A separate live pipeline preflight received a GPT-6 Luna completion and generated 2.51775 seconds of configured Cartesia Sonic-3 audio. SignalWire supplies SIP/PSTN transport; LiveKit, Deepgram, GPT-6 Luna, and Cartesia provide the agent pipeline.
+
+The replacement transport is implemented with `SIGNALWIRE_CALL_MODE=rest_bridge` as the default. It remains untested live: the SignalWire Calling-only API token still needs to be configured. The native outbound SIP path remains available only for deployments that preserve the From host SignalWire requires. No successful REST-bridge call is claimed yet.
 
 ## Account and budget
 
@@ -8,7 +10,29 @@ SignalWire's free Trial Mode blocks outbound calls from SIP endpoints. Funding a
 
 **$5 is not a fixed spending cap.** Adding a payment method enables Auto Top-Up, required for active resources. The documented minimum threshold is $5 and minimum recharge is $10. Falling below $5 can therefore trigger another charge soon after funding $5. Review Billing → Low Balance Settings before funding; this program does not control provider billing. [Auto Top-Up](https://signalwire.com/docs/platform/auto-top-up)
 
-## SignalWire configuration
+## REST bridge configuration
+
+1. Keep one voice-capable US originating number for every assessment call. This setup uses `+12029538818`; the destination remains fixed to `+18054398008`.
+2. In the SignalWire project, create an API token with **Calling-only** scope. Store its value as `SIGNALWIRE_API_TOKEN` in local `.env`, along with the project ID and the Space HTTPS URL. This is a REST API token, separate from a SIP Credential password.
+3. Copy the LiveKit project's inbound SIP hostname into `LIVEKIT_SIP_HOST`, without a scheme, port, or path. The bridge creates a temporary inbound trunk with SIP authentication and a direct dispatch rule targeting the existing call room; do not create an unauthenticated public inbound trunk.
+4. Start the recording before the bridge request. Python then asks SignalWire's REST API to connect a SIP leg to LiveKit, supplying the temporary SIP authentication. Inline TwiML `Dial Number` bridges it to the assessment number with the configured PSTN caller ID. SignalWire supplies telephone transport only; the Python/LiveKit STT, LLM, and TTS pipeline continues to determine every patient reply.
+5. Cleanup ends the SignalWire call and removes the temporary LiveKit SIP resources. Keep the REST token and temporary SIP password private, and review the trace after a live test to verify both routing and cleanup.
+
+```dotenv
+SIP_PROVIDER=signalwire
+SIGNALWIRE_CALL_MODE=rest_bridge
+SIGNALWIRE_SPACE_URL=
+SIGNALWIRE_PROJECT_ID=
+SIGNALWIRE_API_TOKEN=
+LIVEKIT_SIP_HOST=
+SIP_CALLER_NUMBER=
+```
+
+The configured native outbound trunk is not required by REST bridge mode. That mode replaces the SIP origination direction, while the PSTN leg to the assessment line stays outbound from the same caller number. It does not use a SignalWire AI agent, hosted speech-to-speech model, or a second patient implementation.
+
+## Retained native SIP configuration
+
+Select this retained path explicitly with `SIGNALWIRE_CALL_MODE=sip` only for compatible deployments. In the tested LiveKit Cloud project, the captured INVITE used a LiveKit From host despite the stored `from_host` and request's `sip_from_header`, and SignalWire returned 404. A [LiveKit community response](https://community.livekit.io/t/from-host-on-outbound-sip-trunk-is-stored-but-has-no-effect-livekit-cloud/2518) says custom From hosts require Enterprise. Reading the desired host back from the trunk does not prove that the Cloud SIP service uses it on the wire.
 
 1. Create your SignalWire account and Space. Review the billing behavior above before entering payment details.
 2. Establish one caller number. Purchase a voice-capable US local number, or verify an eligible existing number you own under Phone Numbers → Verified. Verification does not port that number, and eligibility is region-restricted: a number rejected as being outside an allowed region cannot be fixed by changing its formatting. Use a purchased US number for this setup when verification is unavailable. Keep the same originating number for the entire assessment. [Caller ID setup](https://signalwire.com/docs/platform/voice/how-to-set-caller-id-or-cnam)
@@ -16,7 +40,7 @@ SignalWire's free Trial Mode blocks outbound calls from SIP endpoints. Funding a
 4. Set the credential's **Send As** to the exact caller number from step 2. Avoid the random-number default. The separate Caller ID text field does not replace Send As for calls to telephone numbers.
 5. Match transport and media settings on both ends. One starting configuration is TCP signaling, optional SRTP, and PCMU enabled. The domain, username, and password must match the LiveKit trunk. [SIP settings and From-header requirements](https://signalwire.com/docs/platform/voice/sip)
 
-## LiveKit outbound trunk
+### Native LiveKit outbound trunk
 
 In LiveKit Cloud, open Telephony → SIP trunks → Create new trunk → Outbound → JSON editor. Use the structure below, replacing each descriptive placeholder with your real configuration. The password here is your SignalWire **SIP Credential password**, separate from an account API token.
 
@@ -34,23 +58,25 @@ In LiveKit Cloud, open Telephony → SIP trunks → Create new trunk → Outboun
 }
 ```
 
-This is a documentation template, not deployable credentials. Enter the password in LiveKit's editor; do not save a filled copy in the repository. Copy the resulting LiveKit trunk ID. The CLI's preflight checks that its number list contains exactly the configured caller, its address/from_host match the SignalWire domain, and its authentication username matches the SIP Credential. [LiveKit trunk configuration](https://docs.livekit.io/telephony/making-calls/outbound-trunk/)
+This is a documentation template, not deployable credentials. Enter the password in LiveKit's editor; do not save a filled copy in the repository. Copy the resulting LiveKit trunk ID. Native mode verifies that the stored number list contains exactly the configured caller, its address/from_host match the SignalWire domain, and its authentication username matches the SIP Credential. It then builds the actual dial request inline with the configured domain, SIP username, and local `SIGNALWIRE_SIP_PASSWORD`; the latest fully inline request still failed with 404 in the tested Cloud account. [LiveKit trunk configuration](https://docs.livekit.io/telephony/making-calls/outbound-trunk/)
 
-LiveKit's installed protocol supports `sip_from_header` with `SIPNamedDest`/`SIPUri`. The code supplies the credential username/domain there while retaining `sip_number` as the expected telephone caller number. It does not inject duplicate raw From headers. [LiveKit protocol definition](https://github.com/livekit/protocol/blob/main/protobufs/livekit_sip.proto)
+LiveKit's installed protocol supports `sip_from_header` with `SIPNamedDest`/`SIPUri`. The retained native path supplies the credential username/domain there while retaining `sip_number` as the expected telephone caller number. That API-level support did not prevent the observed Cloud rewrite. It does not inject duplicate raw From headers. [LiveKit protocol definition](https://github.com/livekit/protocol/blob/main/protobufs/livekit_sip.proto)
 
-## Local configuration
+## Native SIP local configuration
 
 The following fields already exist in `.env`; fill in your real values after provider setup:
 
 ```dotenv
 SIP_PROVIDER=signalwire
+SIGNALWIRE_CALL_MODE=sip
 SIGNALWIRE_SIP_DOMAIN=
 SIGNALWIRE_SIP_USERNAME=
+SIGNALWIRE_SIP_PASSWORD=
 SIP_OUTBOUND_TRUNK_ID=
 SIP_CALLER_NUMBER=
 ```
 
-Set `SIP_CALLER_NUMBER` to the same fixed SignalWire Send As number. You do not need a SignalWire account API key in this program, because LiveKit owns the SIP authentication. Existing STT, LLM, TTS, LiveKit, and recording-storage credentials are still required.
+Set `SIP_CALLER_NUMBER` to the same fixed SignalWire Send As number. Native SIP mode authenticates through the stored LiveKit outbound trunk; REST bridge mode instead requires the Calling-only SignalWire API token described above. Existing STT, LLM, TTS, LiveKit, and recording-storage credentials are required in both modes. Keep `.env`, the API token, native SIP password, temporary inbound SIP password, and storage keys out of Git. `.env.example` must keep credential fields blank.
 
 ```bash
 ../../work/venv/bin/python main.py --check
@@ -79,10 +105,16 @@ For SignalWire alone, $5 divided by $0.011 is about 455 connected minutes (7.6 h
 
 ## Live verification and current blocker
 
-The 28 offline tests pass. Live read-only checks verified the stored LiveKit trunk's caller number, SignalWire address/from_host, and SIP username; OpenAI model lookup and R2 `HeadBucket` also succeeded. These checks do not prove SIP password authentication or PSTN delivery.
+The 35 offline tests pass. Live read-only checks verified the stored LiveKit trunk's caller number, SignalWire address/from_host, and SIP username; OpenAI model lookup and R2 `HeadBucket` also succeeded. A separate live LiveKit-plugin preflight returned a GPT-6 Luna text completion and generated 2.51775 seconds of Cartesia Sonic-3 audio using the configured voice. Those checks do not prove telephone delivery or a coherent conversation.
 
 The first integration startup stopped before dialing because the recorder had not received its start signal. Publishing an empty audio track with the standard LiveKit SDK before Egress fixed that startup dependency. In the next run Egress became active before the single SIP dial attempt, finalized, uploaded, and downloaded an OGG successfully. The dial request returned `404 Domain unavailable (not_found)` before answer. The OGG is 7.306979 seconds of near silence, with an empty transcript and no LLM completion or TTS generation; it is not a completed assessment call.
 
-An unauthenticated `REGISTER` diagnostic without `Contact` returned a 401 challenge for the expected SignalWire realm. This confirms a reachable SIP domain, not successful INVITE authentication or routing. The cause of the 404 remains unconfirmed. Keep `events.jsonl`, `execution.log`, and `metadata.json` when investigating; application logs do not substitute for provider-side SIP signaling records. No automatic redial is performed.
+Later native SIP diagnostics remained unanswered. The latest fully inline run, `call_20261209_152916_28004e31`, also returned `404 Domain unavailable (not_found)` before answer.
+
+An unauthenticated `REGISTER` diagnostic without `Contact` returned a 401 challenge for the expected SignalWire realm. This confirms a reachable SIP domain, not successful INVITE authentication or routing. The downloaded signaling capture then showed that the native INVITE's From host was the LiveKit SIP domain, not the configured SignalWire domain. This is the incompatibility the REST bridge is designed to avoid. Keep `events.jsonl`, `execution.log`, and `metadata.json` when investigating; application logs do not substitute for provider-side SIP signaling records. No automatic redial is performed.
+
+The REST bridge still needs a functional live test. Verify temporary inbound authentication and direct dispatch, REST SIP-leg creation, the PSTN Dial outcome, both voices, and temporary-resource cleanup. Do not treat the previous silent native-mode OGG as evidence for those steps.
+
+When REST responses are available, `carrier_calls.json` records selected status and billing fields for the SIP parent and PSTN child. Request forms containing temporary SIP authentication are not logged. Provider price fields may be absent until a call has finalized and do not account for the separate AI, LiveKit, or storage services.
 
 Still to verify after the signaling issue is resolved: the caller number actually presented to the assessment line, conversational STT/LLM/TTS behavior, both voices in the downloaded recording, and actual latency. A configured Send As value or a silent recording alone does not prove delivery or conversation quality.

@@ -23,6 +23,7 @@ from livekit.plugins import cartesia, deepgram
 import agent
 import main
 import recording
+import signalwire_bridge
 from config import ASSESSMENT_NUMBER, Config, LLM_MODEL, load_scenarios
 
 
@@ -118,12 +119,17 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(result[1]["metrics"]["tts_node_ttfb"], 0.2)
             self.assertIn("[00:02.500] patient:", (artifacts.path / "transcript.txt").read_text())
 
-    def test_signalwire_is_default_and_requires_sip_identity(self):
+    def test_signalwire_is_default_and_requires_bridge_credentials(self):
         with patch.dict(os.environ, {}, clear=True):
             config = Config.from_env()
         self.assertEqual(config.sip_provider, "signalwire")
+        self.assertEqual(config.signalwire_call_mode, "rest_bridge")
+        self.assertIn("SIGNALWIRE_API_TOKEN", config.missing())
+        self.assertIn("LIVEKIT_SIP_HOST", config.missing())
+        config = dataclasses.replace(config, signalwire_call_mode="sip")
         self.assertIn("SIGNALWIRE_SIP_DOMAIN", config.missing())
         self.assertIn("SIGNALWIRE_SIP_USERNAME", config.missing())
+        self.assertIn("SIGNALWIRE_SIP_PASSWORD", config.missing())
         with self.assertRaisesRegex(ValueError, "SIGNALWIRE_SIP_DOMAIN"):
             agent.make_sip_request(config, "test-room")
 
@@ -138,13 +144,17 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_signalwire_from_identity_is_separate_from_phone_caller_id(self):
         config = Config(signalwire_sip_domain="example.sip.signalwire.com",
-                        signalwire_sip_username="patient-simulator", caller_number="+12025550123")
+                        signalwire_sip_username="patient-simulator", caller_number="+12025550123",
+                        signalwire_sip_password="offline-test-password")
         request = agent.make_sip_request(config, "test-room")
         decoded = api.CreateSIPParticipantRequest.FromString(request.SerializeToString())
-        self.assertEqual(decoded.sip_from_header.WhichOneof("uri"), "values")
-        self.assertEqual(decoded.sip_from_header.values.user, config.signalwire_sip_username)
-        self.assertEqual(decoded.sip_from_header.values.host, config.signalwire_sip_domain)
-        self.assertEqual(decoded.sip_number, config.caller_number)
+        self.assertFalse(decoded.HasField("sip_from_header"))
+        self.assertEqual(decoded.sip_trunk_id, "")
+        self.assertEqual(decoded.trunk.from_host, config.signalwire_sip_domain)
+        self.assertEqual(decoded.trunk.hostname, config.signalwire_sip_domain)
+        self.assertEqual(decoded.trunk.auth_username, config.signalwire_sip_username)
+        self.assertEqual(decoded.trunk.auth_password, config.signalwire_sip_password)
+        self.assertEqual(decoded.sip_number, config.signalwire_sip_username)
         self.assertEqual(decoded.sip_call_to, ASSESSMENT_NUMBER)
 
     def test_generic_trunk_has_no_from_override(self):
@@ -152,9 +162,90 @@ class ConfigurationTests(unittest.TestCase):
         self.assertFalse(request.HasField("sip_from_header"))
 
     def test_signalwire_username_is_not_in_configuration_repr(self):
-        config = Config(signalwire_sip_username="patient-sip-identity")
+        config = Config(signalwire_sip_username="patient-sip-identity",
+                        signalwire_sip_password="private-offline-marker")
         self.assertNotIn("patient-sip-identity", repr(config))
+        self.assertNotIn("private-offline-marker", repr(config))
         self.assertEqual(config.redact("SIP user patient-sip-identity rejected"), "SIP user [redacted] rejected")
+        self.assertEqual(config.redact("password private-offline-marker rejected"), "password [redacted] rejected")
+
+    def test_bridge_validates_credential_destinations_and_redacts_token(self):
+        for config in (Config(signalwire_space_url="https://other.example.com"),
+                       Config(signalwire_space_url="https://example.signalwire.com@evil.example"),
+                       Config(signalwire_space_url="https://example.signalwire.com/path"),
+                       Config(livekit_sip_host="other.example.com"),
+                       Config(signalwire_call_mode="unknown")):
+            with self.assertRaises(ValueError):
+                config.validate()
+        config = Config(signalwire_api_token="offline-token-private")
+        self.assertNotIn("offline-token-private", repr(config))
+        self.assertEqual(config.redact("offline-token-private"), "[redacted]")
+
+    def test_bridge_xml_has_only_authorized_number_and_server_cap(self):
+        from xml.etree import ElementTree as ET
+        config = Config(caller_number="+12025550123")
+        xml = ET.fromstring(signalwire_bridge.bridge_instructions(config))
+        self.assertEqual([node.text for node in xml.findall("./Dial/Number")], [ASSESSMENT_NUMBER])
+        self.assertEqual(xml.find("Dial").get("callerId"), config.caller_number)
+        self.assertEqual(xml.find("Dial").get("timeLimit"), "240")
+        self.assertIsNotNone(xml.find("Hangup"))
+        with self.assertRaises(ValueError):
+            signalwire_bridge.bridge_instructions(dataclasses.replace(config, target_number="+12025550124"))
+
+
+class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_authenticated_sip_first_and_no_automatic_dial_retry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = recording.CallArtifacts(Path(temporary) / "call", {})
+            config = Config(caller_number="+12025550123", signalwire_space_url="https://example.signalwire.com",
+                            signalwire_project_id="00000000-0000-0000-0000-000000000001",
+                            signalwire_api_token="offline-token", livekit_sip_host="example.sip.livekit.cloud")
+            lk = Mock()
+            lk.sip.create_sip_inbound_trunk = AsyncMock(return_value=api.SIPInboundTrunkInfo(sip_trunk_id="test-trunk"))
+            lk.sip.create_sip_dispatch_rule = AsyncMock(return_value=api.SIPDispatchRuleInfo(sip_dispatch_rule_id="test-rule"))
+            lk.sip.delete_sip_trunk = AsyncMock()
+            lk.sip.delete_sip_dispatch_rule = AsyncMock()
+            bridge = signalwire_bridge.SignalWireBridge(config, lk, artifacts)
+            bridge.request = AsyncMock(side_effect=[{}, {"sid": "parent", "status": "queued"}])
+            try:
+                await bridge.prepare("test-room")
+                await bridge.dial()
+                trunk = lk.sip.create_sip_inbound_trunk.call_args.args[0].trunk
+                self.assertEqual(list(trunk.numbers), [bridge.username])
+                self.assertTrue(trunk.auth_password)
+                rule = lk.sip.create_sip_dispatch_rule.call_args.args[0].dispatch_rule
+                self.assertEqual(list(rule.trunk_ids), ["test-trunk"])
+                self.assertEqual(rule.rule.dispatch_rule_direct.room_name, "test-room")
+                payload = bridge.request.call_args.kwargs["data"]
+                self.assertTrue(payload["To"].startswith("sip:"))
+                self.assertIn("@example.sip.livekit.cloud;transport=tcp", payload["To"])
+                self.assertEqual(payload["From"], config.caller_number)
+                self.assertEqual(payload["SipAuthPassword"], trunk.auth_password)
+                bridge.request.reset_mock(side_effect=True)
+                bridge.request.side_effect = TimeoutError("outcome unknown")
+                with self.assertRaises(TimeoutError):
+                    await bridge.dial()
+                bridge.request.assert_awaited_once()
+            finally:
+                await bridge.close()
+            lk.sip.delete_sip_trunk.assert_awaited_once()
+            lk.sip.delete_sip_dispatch_rule.assert_awaited_once()
+
+    async def test_partial_prepare_failure_removes_trunk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = recording.CallArtifacts(Path(temporary) / "call", {})
+            lk = Mock()
+            lk.sip.create_sip_inbound_trunk = AsyncMock(return_value=api.SIPInboundTrunkInfo(sip_trunk_id="partial"))
+            lk.sip.create_sip_dispatch_rule = AsyncMock(side_effect=RuntimeError("dispatch failed"))
+            lk.sip.delete_sip_trunk = AsyncMock()
+            bridge = signalwire_bridge.SignalWireBridge(Config(), lk, artifacts)
+            bridge.request = AsyncMock(return_value={})
+            try:
+                with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+                    await bridge.prepare("test-room")
+            finally:
+                await bridge.close()
+            lk.sip.delete_sip_trunk.assert_awaited_once()
 
 
 class SDKCompatibilityTests(unittest.IsolatedAsyncioTestCase):
@@ -263,7 +354,7 @@ class SDKCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
-    async def exercise_call(self, failure=None, duration_limit=False):
+    async def exercise_call(self, failure=None, duration_limit=False, bridge_mode=False):
         order = []
         session = Mock()
         session.stt.aclose = AsyncMock()
@@ -278,7 +369,13 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             captured["agent"] = kwargs["agent"]
         session.start = AsyncMock(side_effect=start)
         room = Mock()
-        room.on.side_effect = lambda _: lambda callback: callback
+        room_callbacks = {}
+        def register(name):
+            def decorate(callback):
+                room_callbacks[name] = callback
+                return callback
+            return decorate
+        room.on.side_effect = register
         room.disconnect = AsyncMock()
         recording_track_source = Mock()
         recording_track_source.aclose = AsyncMock()
@@ -313,21 +410,58 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 raise api.TwirpError("not_found", "recording missing", status=404)
 
         lk.sip.create_sip_participant = AsyncMock(side_effect=dial)
+        bridge = Mock(trunk_id="bridge-trunk")
+        bridge.prepare = AsyncMock()
+        async def bridge_dial():
+            order.append("dial")
+            if failure == "dial":
+                raise TimeoutError("dial outcome unknown")
+            room_callbacks["participant_connected"](SimpleNamespace(
+                identity="carrier-peer", attributes={"sip.trunkID": "bridge-trunk"}))
+            if not duration_limit:
+                captured["agent"].done.set()
+        bridge.dial = AsyncMock(side_effect=bridge_dial)
+        bridge.hangup = AsyncMock(side_effect=lambda: order.append("carrier_hangup"))
+        bridge.poll = AsyncMock()
+        bridge.close = AsyncMock(side_effect=lambda: order.append("bridge_close"))
         cm = MagicMock()
         cm.__aenter__ = AsyncMock(return_value=lk)
         cm.__aexit__ = AsyncMock(return_value=False)
         with tempfile.TemporaryDirectory() as temporary:
-            config = Config(output_dir=Path(temporary), sip_provider="generic")
+            config = Config(output_dir=Path(temporary), sip_provider="signalwire" if bridge_mode else "generic")
             if duration_limit:
                 config = dataclasses.replace(config, max_call_seconds=0)
             with patch.object(Config, "require_ready"), patch("agent.api.LiveKitAPI", return_value=cm), \
                  patch("agent.rtc.Room", return_value=room), patch("agent.connect_room", new_callable=AsyncMock), \
                  patch("agent.publish_recording_track", side_effect=publish_recording_track), \
+                 patch("agent.SignalWireBridge", return_value=bridge), \
                  patch("agent.verify_trunk", new_callable=AsyncMock), patch("agent.build_session", return_value=session), \
                  patch("agent.wait_for_egress", side_effect=active), patch("agent.finish_recording", side_effect=finish):
                 result = await agent.run_call(config, load_scenarios()["basic_scheduling"])
                 metadata = json.loads((result.path / "metadata.json").read_text())
-        return metadata, order, lk
+        return metadata, order, bridge if bridge_mode else lk
+
+    async def test_bridge_records_before_dial_and_removes_ephemeral_resources(self):
+        metadata, order, bridge = await self.exercise_call(bridge_mode=True)
+        self.assertEqual(metadata["sip_routing"], "rest_bridge")
+        self.assertEqual(metadata["status"], "ended")
+        self.assertLess(order.index("recording_active"), order.index("dial"))
+        self.assertLess(order.index("carrier_hangup"), order.index("finish_recording"))
+        self.assertLess(order.index("bridge_close"), order.index("delete_room"))
+        bridge.dial.assert_awaited_once()
+
+    async def test_failed_recording_prevents_bridge_dial(self):
+        metadata, order, bridge = await self.exercise_call(failure="recording", bridge_mode=True)
+        self.assertFalse(metadata["dial_attempted"])
+        bridge.dial.assert_not_awaited()
+        bridge.close.assert_awaited_once()
+
+    async def test_ambiguous_bridge_dial_still_cleans_up_without_retry(self):
+        metadata, order, bridge = await self.exercise_call(failure="dial", bridge_mode=True)
+        self.assertEqual(metadata["status"], "failed")
+        bridge.dial.assert_awaited_once()
+        bridge.hangup.assert_awaited_once()
+        bridge.close.assert_awaited_once()
 
     async def test_recording_active_before_dial_and_cleanup_order(self):
         metadata, order, lk = await self.exercise_call()

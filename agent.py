@@ -20,6 +20,7 @@ from livekit.plugins import cartesia, deepgram, openai, silero
 
 from config import Config, LLM_MODEL, require_authorized_destination
 from recording import CallArtifacts, finish_recording, get_egress, make_egress_request, utc_now, wait_for_egress
+from signalwire_bridge import SignalWireBridge, TERMINAL_STATUSES
 
 logger = logging.getLogger("patient_simulator")
 RECEPTIONIST_ID = "receptionist"
@@ -96,10 +97,20 @@ def make_sip_request(config: Config, room_name: str) -> api.CreateSIPParticipant
     )
     if config.sip_provider == "signalwire":
         config.require_signalwire_identity()
-        # SignalWire authenticates the SIP identity; its fixed Send As number is the PSTN caller ID.
-        request.sip_from_header.CopyFrom(api.SIPNamedDest(values=api.SIPUri(
-            user=config.signalwire_sip_username, host=config.signalwire_sip_domain,
-        )))
+        if not config.signalwire_sip_password:
+            raise ValueError("Configure SIGNALWIRE_SIP_PASSWORD for inline SIP authentication")
+        # A stored-trunk call rewrote the From domain to LiveKit's project domain.
+        # Fully inline configuration sets the SIP identity/domain at the call level.
+        # SignalWire's fixed Send As remains the actual PSTN caller number.
+        request.sip_trunk_id = ""
+        request.sip_number = config.signalwire_sip_username
+        request.trunk.CopyFrom(api.SIPOutboundConfig(
+            hostname=config.signalwire_sip_domain, from_host=config.signalwire_sip_domain,
+            transport=api.SIP_TRANSPORT_TCP, destination_country="US",
+            auth_username=config.signalwire_sip_username,
+            auth_password=config.signalwire_sip_password,
+        ))
+        request.media.encryption = api.SIP_MEDIA_ENCRYPT_ALLOW
     return request
 
 
@@ -141,12 +152,14 @@ async def publish_recording_track(room: rtc.Room) -> rtc.AudioSource:
 
 async def run_call(config: Config, scenario: dict) -> CallArtifacts:
     config.require_ready()
+    use_bridge = config.sip_provider == "signalwire" and config.signalwire_call_mode == "rest_bridge"
     call_id = datetime.now().strftime("call_%Y%m%d_%H%M%S_") + uuid4().hex[:8]
     room_name = "patient-" + call_id
     artifacts = CallArtifacts(config.output_dir / call_id, {
         "call_id": call_id, "scenario_id": scenario["id"], "room_name": room_name,
         "destination": config.target_number, "caller_number": config.caller_number,
         "sip_provider": config.sip_provider,
+        "sip_routing": "rest_bridge" if use_bridge else ("inline" if config.sip_provider == "signalwire" else "stored_trunk"),
         "models": {"stt": "nova-3", "llm": LLM_MODEL, "reasoning_effort": "none",
                    "tts": "sonic-3", "voice": config.voice_id, "turn_detector": "v1-mini"},
         "scenario": scenario, "max_call_seconds": config.max_call_seconds,
@@ -171,6 +184,9 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
     recording_track_source = None
     room_created = False
     dial_attempted = False
+    bridge = None
+    peer_identity = RECEPTIONIST_ID if not use_bridge else None
+    sip_joined = asyncio.Event()
 
     def end(reason: str) -> None:
         if not done.is_set():
@@ -180,8 +196,21 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
 
     @room.on("participant_disconnected")
     def on_participant_disconnected(participant):
-        if participant.identity == RECEPTIONIST_ID:
+        if participant.identity == peer_identity:
             end("receptionist_disconnected")
+
+    @room.on("participant_connected")
+    def on_participant_connected(participant):
+        nonlocal peer_identity
+        if use_bridge and bridge is not None and participant.attributes.get("sip.trunkID") == bridge.trunk_id:
+            peer_identity = participant.identity
+            sip_joined.set()
+        if participant.identity == peer_identity:
+            attributes = {key: value for key, value in participant.attributes.items()
+                          if key in ("sip.callID", "sip.callIDFull", "sip.trunkID", "sip.callStatus")}
+            artifacts.add_event("sip_participant_connected", attributes=attributes)
+            artifacts.metadata["sip_participant_attributes"] = attributes
+            artifacts.flush()
 
     @room.on("disconnected")
     def on_disconnected(reason):
@@ -193,9 +222,13 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
             timeout=aiohttp.ClientTimeout(total=20),
         ) as lk:
             try:
-                artifacts.add_event("trunk_verification_started")
-                await verify_trunk(lk, config)
-                artifacts.add_event("trunk_verified")
+                if use_bridge:
+                    bridge = SignalWireBridge(config, lk, artifacts)
+                    await bridge.prepare(room_name)
+                else:
+                    artifacts.add_event("trunk_verification_started")
+                    await verify_trunk(lk, config)
+                    artifacts.add_event("trunk_verified")
                 await lk.room.create_room(api.CreateRoomRequest(name=room_name, empty_timeout=60, max_participants=3))
                 room_created = True
                 artifacts.add_event("room_created")
@@ -258,7 +291,8 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
                 await asyncio.wait_for(session.start(
                     agent=PatientAgent(scenario, config, artifacts, done), room=room,
                     room_options=room_io.RoomOptions(
-                        participant_identity=RECEPTIONIST_ID,
+                        **({"participant_kinds": [rtc.ParticipantKind.PARTICIPANT_KIND_SIP]} if use_bridge
+                           else {"participant_identity": RECEPTIONIST_ID}),
                         text_input=False, text_output=False, video_input=False,
                         close_on_disconnect=False,
                     ),
@@ -273,11 +307,17 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
                 dial_attempted = True
                 artifacts.add_event("dial_started", destination=config.target_number)
                 # Do not retry dialing: an ambiguous timeout could already have created a call.
-                participant = await lk.sip.create_sip_participant(
-                    make_sip_request(config, room_name), timeout=config.ring_timeout_seconds + 15,
-                )
-                artifacts.metadata.update(status="connected", answered_at=utc_now(), sip_call_id=participant.sip_call_id)
-                artifacts.add_event("call_answered", sip_call_id=participant.sip_call_id)
+                if use_bridge:
+                    await bridge.dial()
+                    await asyncio.wait_for(sip_joined.wait(), timeout=25)
+                    artifacts.metadata.update(status="bridged", bridge_connected_at=utc_now())
+                    artifacts.add_event("bridge_connected")
+                else:
+                    participant = await lk.sip.create_sip_participant(
+                        make_sip_request(config, room_name), timeout=config.ring_timeout_seconds + 15,
+                    )
+                    artifacts.metadata.update(status="connected", answered_at=utc_now(), sip_call_id=participant.sip_call_id)
+                    artifacts.add_event("call_answered", sip_call_id=participant.sip_call_id)
                 artifacts.flush()
                 deadline = asyncio.get_running_loop().time() + config.max_call_seconds
                 while not done.is_set():
@@ -288,6 +328,16 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
                     try:
                         await asyncio.wait_for(done.wait(), timeout=min(5, remaining))
                     except asyncio.TimeoutError:
+                        if bridge is not None:
+                            carrier_status = await bridge.poll()
+                            if carrier_status == "in-progress" and "answered_at" not in artifacts.metadata:
+                                artifacts.metadata.update(status="connected", answered_at=utc_now())
+                                artifacts.add_event("call_answered", evidence="SignalWire PSTN leg in-progress")
+                                artifacts.flush()
+                            elif carrier_status in TERMINAL_STATUSES:
+                                if carrier_status != "completed":
+                                    artifacts.metadata["error"] = "SignalWire PSTN leg " + carrier_status
+                                end("carrier_" + carrier_status)
                         info = await get_egress(lk, artifacts.metadata["recording"]["egress_id"])
                         if info.status != api.EGRESS_ACTIVE:
                             raise RuntimeError("Recording stopped during the conversation")
@@ -298,6 +348,12 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
                 raise
             except Exception as error:
                 artifacts.metadata.update(status="failed", error=config.redact(str(error)))
+                details = getattr(error, "metadata", {})
+                if isinstance(details, dict):
+                    artifacts.metadata["sip_error_details"] = {
+                        key: config.redact(str(value)) for key, value in details.items()
+                        if key in ("sip_status_code", "sip_status", "error_details", "sip_call_id")
+                    }
                 artifacts.add_event("run_error", error=artifacts.metadata["error"])
                 logger.error("Call failed: %s", config.redact(str(error)))
             finally:
@@ -322,11 +378,17 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
                         artifacts.add_event("cleanup_error", step=name, error=config.redact(str(error)))
 
                 if dial_attempted:
-                    await cleanup("hangup", lk.room.remove_participant(api.RoomParticipantIdentity(
-                        room=room_name, identity=RECEPTIONIST_ID,
-                    )))
+                    if bridge is not None:
+                        await cleanup("carrier_hangup", bridge.hangup())
+                        await cleanup("carrier_final_status", bridge.poll())
+                    if peer_identity is not None:
+                        await cleanup("hangup", lk.room.remove_participant(api.RoomParticipantIdentity(
+                            room=room_name, identity=peer_identity,
+                        )))
                     if errors:
                         await cleanup("hangup_delete_room", lk.room.delete_room(api.DeleteRoomRequest(room=room_name)))
+                if bridge is not None:
+                    await cleanup("bridge_close", bridge.close())
                 if session is not None:
                     await cleanup("session_close", session.aclose())
                     # The final history includes late transcripts and updated per-turn metrics.
@@ -345,6 +407,9 @@ async def run_call(config: Config, scenario: dict) -> CallArtifacts:
                         await cleanup("provider_close", component.aclose())
                 if errors:
                     artifacts.metadata.update(cleanup_errors=errors, status="failed")
+                carrier_status = artifacts.metadata.get("carrier_pstn_status")
+                if carrier_status in TERMINAL_STATUSES - {"completed"}:
+                    artifacts.metadata.update(status="failed", error="SignalWire PSTN leg " + carrier_status)
                 artifacts.metadata["ended_at"] = utc_now()
                 artifacts.add_event("run_finished", status=artifacts.metadata["status"],
                                     recording_status=artifacts.metadata["recording"]["status"])
